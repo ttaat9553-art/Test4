@@ -1,0 +1,39 @@
+name: Jailbreak touch package
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/jailbreak-touch/**"
+      - ".github/workflows/jailbreak-touch.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-rootless-deb:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos and iOS SDKs
+        shell: bash
+        run: |
+          brew install ldid
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          git clone https://github.com/theos/sdks.git "$HOME/theos/sdks"
+
+      - name: Build rootless package
+        shell: bash
+        run: |
+          export THEOS="$HOME/theos"
+          chmod +x tools/jailbreak-touch/build.sh
+          tools/jailbreak-touch/build.sh
+          ls -la tools/jailbreak-touch/packages
+
+      - name: Upload Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneMirror-Jailbreak-Touch-rootless
+          path: tools/jailbreak-touch/packages/*.deb
+          if-no-files-found: error
