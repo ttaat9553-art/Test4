@@ -5,6 +5,8 @@
 #import <arpa/inet.h>
 #import <unistd.h>
 #import <errno.h>
+#import <math.h>
+#import <string.h>
 #import "TouchSimulator.h"
 
 #define IM_TOUCH_PORT 17891
