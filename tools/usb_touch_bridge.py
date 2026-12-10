@@ -99,6 +99,7 @@ from pymobiledevice3.remote.tunnel_service import (
 from mdns_discovery import MdnsDiscoveryError, browse_remotepairing
 from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
 from pymobiledevice3.remote.core_device.display_service import DisplayService
+from pymobiledevice3.usbmux import list_devices as _list_mux_devices
 from pymobiledevice3.remote.core_device.pasteboard_service import PasteboardService
 try:
     from pymobiledevice3.remote.core_device.pasteboard_service import POLICY_PROMISE_SECONDARY
@@ -3091,12 +3092,107 @@ class TouchSession:
         except DeviceNotFoundError as discovery_error:
             lockdown = await self._recover_lockdown_via_capture_mux(discovery_error)
         try:
-            await self._connect_with_ddi_recovery(lockdown)
+            version_parts = str(getattr(lockdown, 'product_version', '')).split('.')
+            legacy_ios = (len(version_parts) >= 2 and version_parts[0].isdigit() and
+                          (int(version_parts[0]) < 17 or
+                           (int(version_parts[0]) == 17 and version_parts[1].isdigit() and int(version_parts[1]) < 4)))
+            if self.transport_mode == 'usb' and legacy_ios:
+                await self._connect_jailbreak_touch(lockdown)
+            else:
+                await self._connect_with_ddi_recovery(lockdown)
         finally:
             # The tunnel/RSD scopes do not own the usbmux Lockdown client.
             # Always close it, including failures before start_tunnel enters.
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(lockdown.close(), 2)
+
+    async def _connect_jailbreak_touch(self, lockdown) -> None:
+        """Connect to the optional Dopamine SpringBoard touch endpoint over USBMux."""
+        if not self.udid and not getattr(lockdown, 'udid', None):
+            raise BridgePrerequisiteError('jailbreak_touch_device_unknown',
+                                          'The selected device UDID is unavailable.')
+        target = self.udid or lockdown.udid
+        await self._emit_status('connecting_jailbreak_touch')
+        try:
+            devices = await _list_mux_devices()
+            device = next((item for item in devices if _udid_matches(item.serial, target)), None)
+            if device is None:
+                raise DeviceNotFoundError('The selected USB device is not visible to usbmuxd.')
+            raw_socket = await device.connect(17891)
+            reader, writer = await asyncio.open_connection(sock=raw_socket)
+        except Exception as error:
+            raise BridgePrerequisiteError(
+                'jailbreak_touch_tweak_unavailable',
+                'This iOS version needs the iPhoneMirror jailbreak touch tweak. Install the rootless package, enable Dopamine/ElleKit, respring, and reconnect.'
+            ) from error
+
+        try:
+            writer.write(b'{"kind":"hello"}\n')
+            await writer.drain()
+            response = await asyncio.wait_for(reader.readline(), 4)
+            hello = json.loads(response.decode('utf-8'))
+            if (hello.get('ok') is not True or
+                    hello.get('service') != 'iphoneMirror.jailbreak_touch.v1'):
+                raise BridgePrerequisiteError('jailbreak_touch_protocol_mismatch',
+                                              'The installed jailbreak touch endpoint has an incompatible protocol.')
+            self.gate_open = True
+            self.auth_mode = 'jailbreak'
+            await self.ipc.emit({
+                'event': 'ready', 'protocol': 2, 'generation': 1,
+                'capabilities': ['iphoneMirror.jailbreak_touch.v1'],
+                'udid': target, 'rateHz': self.rate_hz, 'gateOpen': True,
+                'authMode': 'jailbreak', 'transport': 'usb',
+                'nativeKeyboardSupported': False,
+            })
+            await self._serve_jailbreak_touch(reader, writer)
+        finally:
+            with contextlib.suppress(Exception):
+                writer.write(b'{"kind":"reset"}\n')
+                await writer.drain()
+                await asyncio.wait_for(reader.readline(), 1)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def _serve_jailbreak_touch(self, reader, writer) -> None:
+        active_pointer = None
+        warned_unsupported = set()
+        async for frame in self.ipc.read_messages():
+            kind = frame.get('kind')
+            if kind == MESSAGE_KIND:
+                try:
+                    _, _, points = decode_touch_batch(frame)
+                    if len(points) != 1:
+                        raise ValueError('This jailbreak touch backend supports one active pointer.')
+                    point = points[0]
+                    pointer_id = point['pointerId']
+                    action = point['action']
+                    if action == 'down':
+                        active_pointer = pointer_id
+                    elif action in ('move', 'up') and active_pointer != pointer_id:
+                        raise ValueError('Touch pointer does not match the active contact.')
+                    command = {
+                        'kind': 'touch', 'action': action,
+                        'x': float(point['normalizedX']), 'y': float(point['normalizedY']),
+                    }
+                    writer.write((json.dumps(command, separators=(',', ':')) + '\n').encode('utf-8'))
+                    await writer.drain()
+                    reply = await asyncio.wait_for(reader.readline(), 3)
+                    result = json.loads(reply.decode('utf-8'))
+                    if result.get('ok') is not True:
+                        raise RuntimeError('The device rejected a touch event.')
+                    if action == 'up':
+                        active_pointer = None
+                except Exception as error:
+                    await self.ipc.emit({'event': 'warning', 'code': 'jailbreak_touch_input_rejected',
+                                         'message': str(error)[:180]})
+            elif kind in ('keyboard_batch', 'button_event', 'paste_text', 'read_clipboard'):
+                if kind not in warned_unsupported:
+                    warned_unsupported.add(kind)
+                    await self.ipc.emit({'event': 'warning', 'code': 'jailbreak_touch_feature_unavailable',
+                                         'message': f'{kind} is not supported by the jailbreak touch backend.'})
+            elif kind in ('touch_display_preview', 'device_hub'):
+                continue
 
     async def _connect_wireless(self):
         """Race discovery against Network lookup; only one path initializes HID."""
