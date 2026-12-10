@@ -1,0 +1,9 @@
+Package: com.iphonemirror.jailbreak-touch
+Name: iPhoneMirror Jailbreak Touch
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: USB touch endpoint for jailbroken iOS 15/16 devices.
+Maintainer: iPhoneMirror
+Author: iPhoneMirror contributors
+Section: Tweaks
+Depends: ellekit, firmware (>= 15.0)
