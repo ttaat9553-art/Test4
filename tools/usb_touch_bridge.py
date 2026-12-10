@@ -3178,11 +3178,16 @@ class TouchSession:
                     writer.write((json.dumps(command, separators=(',', ':')) + '\n').encode('utf-8'))
                     await writer.drain()
                     reply = await asyncio.wait_for(reader.readline(), 3)
+                    if not reply:
+                        raise ConnectionError('The jailbreak touch endpoint disconnected.')
                     result = json.loads(reply.decode('utf-8'))
                     if result.get('ok') is not True:
-                        raise RuntimeError('The device rejected a touch event.')
+                        raise ConnectionError('The device rejected a touch event and closed the endpoint.')
                     if action == 'up':
                         active_pointer = None
+                except (ConnectionError, OSError, TimeoutError) as error:
+                    raise BridgePrerequisiteError('jailbreak_touch_connection_lost',
+                                                  'The jailbreak touch connection was lost.') from error
                 except Exception as error:
                     await self.ipc.emit({'event': 'warning', 'code': 'jailbreak_touch_input_rejected',
                                          'message': str(error)[:180]})
